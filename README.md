@@ -10,6 +10,16 @@ Runs work in separate processes from a Blood program. If the work hangs, crashes
 
 `worker_trial` is a test program and is not needed by users.
 
+## Add it
+
+```sh
+blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_core
+blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_pool --caps Clock,Fs,Net,Process,Random
+blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_serve --caps Env,Net,Process,Scheduler
+```
+
+To use a copy in your own workspace, list its folder in `members`, such as `"lib/blood-workers/pkg/*"`, and write the same `caps` on each `Dep`.
+
 ## The program that does the work
 
 ```blood
