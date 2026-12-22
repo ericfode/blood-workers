@@ -1,0 +1,78 @@
+namespace worker_serve
+
+@derive(Eq)
+pub struct Ask {
+    pub left_ms: u64
+    pub body: Vec<u8>
+}
+
+pub enum Reply {
+    Answer { body: Vec<u8> }
+    Refusal { reason: Vec<u8> }
+}
+
+pub enum Broken {
+    NotAWorker
+    Socket { error: std.sys.IoError }
+}
+
+priv struct Task {
+    priv request: u64
+    priv ask: Ask
+}
+
+pub fn is_worker() -> bool needs { std.sys.Env } { std.sys.Env.var(worker_core.SOCKET_VARIABLE) is .Some(_) }
+
+pub fn run(handle: Ask -> Reply) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Process, std.tasks.Tasks } fails { Broken } {
+    let .Some(path) = std.sys.Env.var(worker_core.SOCKET_VARIABLE) else { fail .NotAWorker }
+    let .Some(key) = std.sys.Env.var(worker_core.KEY_VARIABLE) else { fail .NotAWorker }
+    let limit = std.num.parse_u64(std.sys.Env.var(worker_core.LIMIT_VARIABLE) ?? "") ?? 0
+    let fd = try { std.sys.Unix.connect(path)? } catch { e => fail .Socket(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    say(fd, .Hello { protocol: worker_core.PROTOCOL, key: std.bytes.of_str(key) })?
+    let tasks: std.sync.Channel<Task> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move tasks)
+    scope {
+        let reader = fork { listen(fd, limit, tasks) }
+        let ended = try work(fd, tasks, handle)
+        std.tasks.Task.join_ok(move reader)
+        if ended is .Err(e) { fail e }
+    }
+}
+
+priv fn work(fd: std.os.Fd, tasks: std.sync.Channel<Task>, handle: Ask -> Reply) needs { std.sys.Net } fails { Broken } {
+    loop {
+        let task = try { tasks.recv()? } catch { std.sync.ChannelClosed {} => { return } }
+        match handle(task.ask) {
+            .Answer(body) => say(fd, .Answer { request: task.request, body })?,
+            .Refusal(reason) => say(fd, .Refusal { request: task.request, reason })?,
+        }
+    }
+}
+
+priv fn listen(fd: std.os.Fd, limit: u64, tasks: std.sync.Channel<Task>) needs { std.sys.Net, std.sys.Process } {
+    let inbox = worker_core.Inbox.new(limit)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        let got = std.sys.Net.recv_upto(fd, mut bytes, 65_536) ?? 0
+        if got == 0 { break }
+        inbox.push(bytes)
+        let whole = try {
+            while inbox.next()? is .Some(f) {
+                if f is .Ask { request, left_ms, body } {
+                    let _ = tasks.send(Task { request, ask: Ask { left_ms, body: body.clone() } })
+                }
+            }
+            true
+        } catch { worker_core.BadFrame { .. } => false }
+        if !whole { break }
+    }
+    std.sys.Process.exit(0)
+}
+
+priv fn say(fd: std.os.Fd, move f: worker_core.Frame) needs { std.sys.Net } fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    f.write(mut out)
+    try { std.sys.Net.send(fd, out)? } catch { e => fail .Socket(e) }
+}

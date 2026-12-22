@@ -1,0 +1,59 @@
+namespace worker_core.frame_tests
+
+priv fn sample(mut tape: std.Tape) -> worker_core.Frame {
+    let id = tape.draw<u64>()
+    let body = tape.bytes(40)
+    match tape.pick(4) {
+        0 => .Hello { protocol: id, key: body },
+        1 => .Ask { request: id, left_ms: tape.draw<u64>(), body },
+        2 => .Answer { request: id, body },
+        _ => .Refusal { request: id, reason: body },
+    }
+}
+
+test "frames survive any split of the byte stream" (seed: u64, mut tape: std.Tape) {
+    let sent: Vec<worker_core.Frame> = []
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..tape.pick(8) + 1 {
+        let f = sample(mut tape)
+        f.write(mut wire)
+        sent.push(move f)
+    }
+    let inbox = worker_core.Inbox.new(64)
+    let got: Vec<worker_core.Frame> = []
+    let at: u64 = 0
+    while at < wire.len() {
+        let to = std.num.min(at + 1 + tape.pick(30), wire.len())
+        inbox.push(wire.view_of()[at..to])
+        at = to
+        while inbox.next()? is .Some(f) { got.push(f.clone()) }
+    }
+    assert got == sent
+}
+
+test "the bytes of an ask are fixed" {
+    let wire = std.bytes.Bytes.new()
+    worker_core.Frame.Ask { request: 258, left_ms: 3, body: std.bytes.of_str("hi") }.write(mut wire)
+    let want: Vec<u8> = [19, 0, 0, 0, 2, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 104, 105]
+    assert wire.view_of().to_vec() == want
+}
+
+priv fn refused(bytes: Vec<u8>) -> bool {
+    let inbox = worker_core.Inbox.new(64)
+    inbox.push(bytes)
+    try {
+        let _ = inbox.next()?
+        false
+    } catch {
+        worker_core.BadFrame { .. } => true
+    }
+}
+
+test "broken frames are refused before their body arrives" {
+    assert refused([65, 0, 0, 0])
+    assert refused([255, 255, 255, 255])
+    assert refused([8, 0, 0, 0])
+    assert refused([9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert refused([9, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert !refused([64, 0, 0, 0])
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "worker_serve"
+    version: "0.1.0"
+    caps: [.Env, .Net, .Process, .Scheduler]
+    deps: [Dep { name: "worker_core" }]
+}

@@ -1,0 +1,274 @@
+namespace worker_trial
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live } {
+        let role = std.sys.Env.arg(0) ?? ""
+        if worker_serve.is_worker() {
+            return provide { std.tasks.PoolTasks } { serve(role) }
+        }
+        if role == "abandon" {
+            abandon() ?? ()
+            return 0
+        }
+        run_cases(role)
+    }
+}
+
+priv const CASES: [str; 13] = ["echo", "deadline", "crash", "retry", "refusal", "cancel", "full", "deploy", "bad_deploy", "slow_start", "memory", "close", "orphan"]
+
+priv fn run_cases(only: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix } {
+    let failed: u64 = 0
+    for name in CASES {
+        if only.is_empty() || only == name {
+            let before = std.sys.Clock.now()
+            let wrong = try { case(name)? } catch { std.sys.IoError { kind, path } => "stopped: ${kind.message()} $path" }
+            let ms = (std.sys.Clock.now() - before) / 1_000_000
+            if wrong.is_empty() {
+                std.sys.Stdio.eprintln("ok    $name ($ms ms)")
+            } else {
+                failed += 1
+                std.sys.Stdio.eprintln("FAIL  $name: $wrong")
+            }
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv struct Seen {
+    priv answers: Map<u64, str>
+    priv versions: Map<u64, u64>
+    priv lost: Map<u64, worker_core.Loss>
+    priv refusals: Map<u64, str>
+    priv switched: u64
+    priv refused: u64
+    priv exits: u64
+    priv signals: u64
+}
+
+priv linear struct Bench {
+    priv pool: worker_pool.Pool
+    priv lane: worker_pool.LaneId
+    priv seen: Seen
+    priv me: str
+}
+
+priv fn program(me: str, role: str) -> worker_pool.Program { worker_pool.Program { path: me.clone(), args: [role.clone()], stderr: .Null } }
+
+priv fn quick(size: u64) -> worker_core.Terms { worker_core.Terms { size, queue: 1_000, start_within_ms: 3_000, stop_within_ms: 500, restart_min_ms: 5, restart_max_ms: 50, start_tries: 2 } }
+
+priv fn bench(role: str, size: u64, limit: Option<u64>) -> Bench needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let pool = worker_pool.Pool.open("/tmp", worker_pool.Options {})?
+    let lane = pool.add(worker_pool.Program { data_limit_bytes: limit, ..program(me, role) }, if role == "mute" { worker_core.Terms { start_within_ms: 300, ..quick(size) } } else { quick(size) })
+    Bench { pool: move pool, lane, seen: Seen { answers: Map.new(), versions: Map.new(), lost: Map.new(), refusals: Map.new(), switched: 0, refused: 0, exits: 0, signals: 0 }, me }
+}
+
+priv fn ask(mut b: Bench, text: str, within_ms: u64, tries: u64) -> u64 needs { std.sys.Clock } {
+    let t = try { b.pool.submit(b.lane, std.bytes.of_str(text), within_ms, tries)? } catch { worker_pool.NotTaken.Busy | worker_pool.NotTaken.TooLarge(_) => { return 0 } }
+    t.request
+}
+
+priv fn note(mut s: Seen, events: Vec<worker_pool.Event>) {
+    for e in events {
+        match e {
+            .Done { ticket, result } => match result {
+                .Answer { version, body } => {
+                    s.answers.insert(ticket.request, std.text.from_utf8_slice(body) ?? "?")
+                    s.versions.insert(ticket.request, version)
+                },
+                .Refusal { version: _, reason } => s.refusals.insert(ticket.request, std.text.from_utf8_slice(reason) ?? "?"),
+                .Lost(loss) => s.lost.insert(ticket.request, loss),
+            },
+            .Switched { lane: _, version } => { s.switched = version },
+            .Refused { lane: _, version } => { s.refused = version },
+            .Exited { lane: _, version: _, exit } => {
+                s.exits += 1
+                if exit is .Signal(_) { s.signals += 1 }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn turn(mut b: Bench) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let events: Vec<worker_pool.Event> = []
+    b.pool.turn(5_000, mut events)?
+    note(mut b.seen, events)
+}
+
+priv fn ended(s: Seen, request: u64) -> bool { s.answers.contains(request) || s.lost.contains(request) || s.refusals.contains(request) }
+
+priv fn outcome(mut b: Bench, request: u64) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !ended(b.seen, request) && std.sys.Clock.now() < until { turn(mut b)? }
+    if b.seen.answers.lookup(request) is .Some(a) { return a.clone() }
+    if b.seen.refusals.lookup(request) is .Some(r) { return "refused:$r" }
+    if b.seen.lost.lookup(request) is .Some(l) { return match l { .TimedOut => "timed out", .Crashed => "crashed", .Cancelled => "cancelled" } }
+    "nothing"
+}
+
+priv fn finish(move b: Bench) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } {
+    let Bench { pool, .. } = move b
+    let events: Vec<worker_pool.Event> = []
+    worker_pool.Pool.close(move pool, 1_000, mut events)
+}
+
+priv fn case(name: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    if name == "orphan" { return orphan()? }
+    if name == "close" { return close()? }
+    let b = bench(if name == "slow_start" { "mute" } else { "first" }, if name == "echo" || name == "deploy" { 3 } else { 1 }, if name == "memory" { .Some(150_000_000) } else { .None })?
+    defer finish(move b)
+    match name {
+        "echo" => echo(mut b)?,
+        "deadline" => deadline(mut b)?,
+        "crash" => {
+            let a = ask(mut b, "crash", 5_000, 2)
+            let c = ask(mut b, "trap", 5_000, 1)
+            let d = ask(mut b, "echo:alive", 5_000, 1)
+            same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?} ${b.seen.exits}", "crashed crashed alive 3")
+        },
+        "retry" => {
+            let marker = "/tmp/worker-trial-${std.sys.Process.pid()}"
+            let a = ask(mut b, "once:$marker", 5_000, 2)
+            let got = outcome(mut b, a)?
+            std.sys.Fs.remove(marker) ?? ()
+            same(got, "second")
+        },
+        "refusal" => {
+            let a = ask(mut b, "refuse:no", 5_000, 2)
+            same(outcome(mut b, a)?, "refused:no")
+        },
+        "cancel" => cancel(mut b)?,
+        "full" => {
+            for _ in 0..1_000 { let _ = ask(mut b, "echo:x", 5_000, 1) }
+            same("${ask(mut b, "echo:x", 5_000, 1)}", "0")
+        },
+        "deploy" => deploy(mut b)?,
+        "bad_deploy" => {
+            let _ = b.pool.deploy(b.lane, program(b.me, "broken"))
+            while b.seen.refused == 0 { turn(mut b)? }
+            let a = ask(mut b, "role", 5_000, 1)
+            same("${b.seen.refused} ${b.seen.switched} ${outcome(mut b, a)?}", "2 0 first")
+        },
+        "slow_start" => {
+            let a = ask(mut b, "role", 500, 1)
+            let got = outcome(mut b, a)?
+            same("$got ${b.seen.signals}", "timed out 1")
+        },
+        "memory" => {
+            let a = ask(mut b, "eat:50000000", 10_000, 1)
+            let c = ask(mut b, "eat:500000000", 10_000, 1)
+            let d = ask(mut b, "echo:alive", 10_000, 1)
+            same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?}", "48 crashed alive")
+        },
+        _ => "unknown case",
+    }
+}
+
+priv fn same(got: str, want: str) -> str { if got == want { "" } else { "got $got, wanted $want" } }
+
+priv fn echo(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let sent: Vec<(u64, u64)> = []
+    for i in 0..300 {
+        let size = if i % 50 == 7 { 3_000_000 + i } else { i * 37 }
+        let body = "x".repeat(size)
+        sent.push((ask(mut b, "echo:$body", 20_000, 1), size))
+    }
+    for (request, size) in sent {
+        let got = outcome(mut b, request)?
+        if got.len() != size { return "request $request of $size bytes came back as ${got.len()} bytes" }
+    }
+    same("${b.seen.exits}", "0")
+}
+
+priv fn deadline(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let warm = ask(mut b, "pid", 5_000, 1)
+    let first = outcome(mut b, warm)?
+    let before = std.sys.Clock.now()
+    let a = ask(mut b, "spin", 200, 5)
+    let c = ask(mut b, "sleep:100000", 5_000, 1)
+    let got = outcome(mut b, a)?
+    let ms = (std.sys.Clock.now() - before) / 1_000_000
+    if ms < 199 || ms > 400 { return "the limit of 200 ms ended after $ms ms" }
+    let _ = b.pool.cancel(worker_pool.Ticket { lane: b.lane, request: c }, mut [])
+    let d = ask(mut b, "pid", 5_000, 1)
+    let second = outcome(mut b, d)?
+    if first == second { return "the overdue process $first still answers" }
+    same(got, "timed out")
+}
+
+priv fn cancel(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let warm = ask(mut b, "role", 5_000, 1)
+    let _ = outcome(mut b, warm)?
+    let a = ask(mut b, "spin", 60_000, 1)
+    let c = ask(mut b, "echo:x", 60_000, 1)
+    let events: Vec<worker_pool.Event> = []
+    b.pool.turn(20, mut events)?
+    for request in [a, c] { if !b.pool.cancel(worker_pool.Ticket { lane: b.lane, request }, mut events) { return "request $request was not found" } }
+    note(mut b.seen, events)
+    let d = ask(mut b, "echo:next", 5_000, 1)
+    same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?}", "cancelled cancelled next")
+}
+
+priv fn deploy(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let sent: Vec<u64> = []
+    let after: Vec<u64> = []
+    for i in 0..2_000 {
+        if i == 400 { let _ = b.pool.deploy(b.lane, program(b.me, "second")) }
+        if b.seen.switched == 0 || after.len() < 50 {
+            let request = ask(mut b, "sleep:1", 20_000, 1)
+            sent.push(request)
+            if b.seen.switched > 0 { after.push(request) }
+            turn(mut b)?
+        }
+    }
+    let old: u64 = 0
+    for request in sent {
+        let got = outcome(mut b, request)?
+        if got == "first" { old += 1 } else { if got != "second" { return "request $request ended with $got" } }
+    }
+    for request in after { if (b.seen.versions.lookup(request) ?? 0) != 2 { return "request $request ran on the old version" } }
+    if old == 0 || after.is_empty() { return "the versions did not overlap the load" }
+    same("${b.seen.lost.len()} ${b.seen.switched}", "0 2")
+}
+
+priv fn abandon() needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
+    let b = bench("first", 1, .None)?
+    defer finish(move b)
+    let a = ask(mut b, "pid", 5_000, 1)
+    std.sys.Stdio.write_out("${outcome(mut b, a)?}\n")?
+    let c = ask(mut b, "spin", 60_000, 1)
+    let _ = outcome(mut b, c)?
+}
+
+priv fn orphan() -> str needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args.push("abandon")
+    let parent = std.sys.spawn_io(command, .piped())?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.IoChild.read_stdout_some(mut parent, mut line) ?? 0
+    std.sys.Clock.sleep(std.time.millis(100))
+    let pid = std.num.parse_u64((line.to_str() ?? "").trim()) ?? 0
+    let alive = pid > 0 && (try std.sys.Process.kill(pid, 0)).is_ok()
+    std.sys.Process.kill(std.sys.IoChild.pid(parent).to_u64(), 9) ?? ()
+    let _ = std.sys.IoChild.wait_within(mut parent, 1_000_000_000) ?? .None
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while (try std.sys.Process.kill(pid, 0)).is_ok() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let left = std.sys.Clock.now() >= until
+    std.sys.IoChild.abort(move parent)
+    same("$alive $left", "true false")
+}
+
+priv fn close() -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+    let b = bench("first", 2, .None)?
+    let short = ask(mut b, "sleep:50", 5_000, 1)
+    let long = ask(mut b, "spin", 60_000, 1)
+    let queued = ask(mut b, "sleep:50", 60_000, 1)
+    let events: Vec<worker_pool.Event> = []
+    b.pool.turn(20, mut events) ?? ()
+    let Bench { pool, seen, .. } = move b
+    worker_pool.Pool.close(move pool, 700, mut events)
+    note(mut seen, events)
+    let lost = seen.lost.lookup(long) == .Some(.Cancelled)
+    same("${seen.answers.lookup(short) ?? ""} ${seen.answers.lookup(queued) ?? ""} $lost", "first first true")
+}

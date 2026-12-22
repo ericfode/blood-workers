@@ -1,0 +1,11 @@
+Package {
+    name: "worker_trial"
+    version: "0.1.0"
+    entry: "worker_trial.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "worker_core", caps: [] }
+        Dep { name: "worker_serve", caps: [.Env, .Net, .Process, .Scheduler] }
+        Dep { name: "worker_pool", caps: [.Clock, .Fs, .Net, .Process, .Random] }
+    ]
+}
