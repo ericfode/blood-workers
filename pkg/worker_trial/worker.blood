@@ -1,0 +1,58 @@
+namespace worker_trial
+
+priv fn serve(role: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
+    if role == "broken" { return 9 }
+    if role == "mute" { std.sys.Clock.sleep(std.time.seconds(60)) }
+    try {
+        worker_serve.run { ask => obey(role, ask) }?
+        0
+    } catch { worker_serve.Broken.NotAWorker | worker_serve.Broken.Socket(_) => 1 }
+}
+
+priv fn obey(role: str, ask: worker_serve.Ask) -> worker_serve.Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let text = std.text.from_utf8_slice(ask.body) ?? ""
+    let cut = text.find(":") ?? text.len()
+    let word = text[0..cut].clone()
+    let rest = if cut < text.len() { text[cut + 1..].clone() } else { "" }
+    let answer = match word {
+        "echo" => rest,
+        "role" => role.clone(),
+        "pid" => "${std.sys.Process.pid()}",
+        "sleep" => {
+            std.sys.Clock.sleep(std.time.millis((std.num.parse_u64(rest) ?? 0).to_i64()))
+            role.clone()
+        },
+        "spin" => "${spin()}",
+        "eat" => "${eat(std.num.parse_u64(rest) ?? 0)}",
+        "trap" => "${rest.byte(999)}",
+        "once" => {
+            if !(std.sys.Fs.exists(rest) ?? false) {
+                std.sys.Fs.write(rest, []) ?? ()
+                std.sys.Process.exit(3)
+            }
+            "second"
+        },
+        "refuse" => { return .Refusal(std.bytes.of_str(rest)) },
+        _ => {
+            std.sys.Process.exit(3)
+            ""
+        },
+    }
+    .Answer(std.bytes.of_str(answer))
+}
+
+priv fn spin() -> u64 {
+    let x: u64 = 1
+    while x != 0 { x = (x * 5 + 1) % 1_000_003 + 1 }
+    x
+}
+
+priv fn eat(bytes: u64) -> u64 {
+    let held: Vec<Vec<u8>> = []
+    while held.len() * 1_048_576 < bytes {
+        let block: Vec<u8> = []
+        for i in 0..1_048_576 { block.push((i % 251).to_u8()) }
+        held.push(move block)
+    }
+    held.len()
+}
