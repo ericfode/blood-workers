@@ -2,30 +2,32 @@ namespace worker_core.lane_tests
 
 priv const REQUESTS: u64 = 2
 
+priv const FIRST: worker_core.Version = worker_core.Version { raw: 1 }
+
 @derive(Copy, Eq)
 priv enum Bug { None, TrustsAnyAnswer, ReusesWorkerIds, ReportsKillAsExit, StaleClock }
 
 @derive(Copy, Eq, Ord, Hash)
-priv enum Act { Tick, Lapse, Submit, Cancel, Deploy, Close, Hello(u64), Work(u64), Deliver(u64), Late(u64), Die(u64) }
+priv enum Act { Tick, Lapse, Submit, Cancel, Deploy, Close, Hello(u64), Work(u64), Deliver(u64), Late(u64), Die(u64), Lie { worker: u64, request: u64 } }
 
 @derive(Copy, Eq, Ord, Hash)
 priv struct Proc {
-    priv id: u64
-    priv version: u64
+    priv id: worker_core.WorkerId
+    priv version: worker_core.Version
     priv up: bool = false
     priv told_to_end: bool = false
-    priv asked: Option<u64> = .None
-    priv answered: Option<u64> = .None
+    priv asked: Option<worker_core.RequestId> = .None
+    priv answered: Option<worker_core.RequestId> = .None
 }
 
 @derive(Copy, Eq, Ord, Hash)
 priv struct Reply {
-    priv worker: u64
-    priv request: u64
+    priv worker: worker_core.WorkerId
+    priv request: worker_core.RequestId
 }
 
 @derive(Copy, Eq, Ord, Hash)
-priv enum Fault { SentTwice, SentToOldVersion, SentUnready, EndedLate, WrongWorker, NotSettled, Overslept }
+priv enum Fault { SentTwice, SentToOldVersion, SentUnready, EndedLate, WrongWorker, NotSettled, Overslept, TriedTooOften }
 
 @derive(Eq, Ord, Hash)
 priv struct World {
@@ -34,10 +36,11 @@ priv struct World {
     priv procs: Vec<Proc> = []
     priv ghosts: Vec<Reply> = []
     priv due: Vec<u64> = []
-    priv ends: Vec<u64> = []
+    priv sends: Vec<u64> = []
+    priv ends: Vec<worker_core.RequestId> = []
     priv crashes: u64 = 0
     priv deploys: u64 = 0
-    priv switched: u64 = 1
+    priv switched: worker_core.Version = FIRST
     priv closed: bool = false
     priv behind: bool = false
     priv faults: Vec<Fault> = []
@@ -46,7 +49,7 @@ priv struct World {
 @derive(Copy)
 priv struct Pool {
     priv bug: Bug
-    priv size: u64
+    priv size: worker_core.Count
     priv last: u64
     priv crashes: u64
     priv deploys: u64
@@ -66,15 +69,18 @@ impl verify.Named<Act> for Pool {
             .Deliver(_) => "deliver",
             .Late(_) => "late",
             .Die(_) => "die",
+            .Lie { .. } => "lie",
         }
     }
 }
 
-priv fn terms(size: u64) -> worker_core.Terms {
+priv fn terms(size: worker_core.Count) -> worker_core.Terms {
     worker_core.Terms { size, queue: 2, start_within_ms: 2, stop_within_ms: 1, restart_min_ms: 1, restart_max_ms: 2, start_tries: 2 }
 }
 
-priv fn proc_at(w: World, id: u64) -> u64 {
+priv fn tries_of(request: worker_core.RequestId) -> worker_core.Count { if request.raw == 0 { 2 } else { 1 } }
+
+priv fn proc_at(w: World, id: worker_core.WorkerId) -> u64 {
     for i in 0..w.procs.len() { if w.procs[i].id == id { return i } }
     w.procs.len()
 }
@@ -82,7 +88,7 @@ priv fn proc_at(w: World, id: u64) -> u64 {
 priv fn carry_out(m: Pool, mut w: World, move first: Vec<worker_core.Effect>) {
     let effects = first
     w.behind = false
-    w.lane.settle(w.now, terms(m.size), mut effects)
+    w.lane.settle(w.now, mut effects)
     let at: u64 = 0
     while at < effects.len() {
         let e = effects[at]
@@ -97,6 +103,8 @@ priv fn carry_out(m: Pool, mut w: World, move first: Vec<worker_core.Effect>) {
                     if w.procs[i].asked is .Some(_) || w.procs[i].answered is .Some(_) { w.faults.push(.SentTwice) }
                     if w.procs[i].version != w.switched { w.faults.push(.SentToOldVersion) }
                     w.procs[i].asked = .Some(request)
+                    w.sends[request.raw] += 1
+                    if w.sends[request.raw] > tries_of(request) { w.faults.push(.TriedTooOften) }
                 }
             },
             .Stop(worker) => {
@@ -107,8 +115,8 @@ priv fn carry_out(m: Pool, mut w: World, move first: Vec<worker_core.Effect>) {
                 let i = proc_at(w, worker)
                 w.procs[i].told_to_end = true
                 if m.bug is .ReportsKillAsExit {
-                    w.lane.exited(w.now, terms(m.size), worker, mut effects)
-                    w.lane.settle(w.now, terms(m.size), mut effects)
+                    w.lane.exited(w.now, worker, mut effects)
+                    w.lane.settle(w.now, mut effects)
                 }
             },
             .Lost { request, loss: _ } => w.ends.push(request),
@@ -117,25 +125,29 @@ priv fn carry_out(m: Pool, mut w: World, move first: Vec<worker_core.Effect>) {
         }
     }
     let again: Vec<worker_core.Effect> = []
-    w.lane.settle(w.now, terms(m.size), mut again)
+    w.lane.settle(w.now, mut again)
     if again.len() > 0 { w.faults.push(.NotSettled) }
 }
 
-priv fn hand_over(m: Pool, mut w: World, r: Reply) {
+priv fn hand_over(m: Pool, mut w: World, r: Reply) -> Vec<worker_core.Effect> {
     let worker = r.worker
     if m.bug is .ReusesWorkerIds && w.procs.len() > 0 { worker = w.procs[w.procs.len() - 1].id }
     let clock = if m.bug is .StaleClock && w.now > 0 { w.now - 1 } else { w.now }
     let taken = w.lane.answer(clock, worker, r.request)
     if taken || m.bug is .TrustsAnyAnswer {
         w.ends.push(r.request)
-        if w.due[r.request] <= w.now { w.faults.push(.EndedLate) }
+        if w.due[r.request.raw] <= w.now { w.faults.push(.EndedLate) }
         if worker != r.worker { w.faults.push(.WrongWorker) }
+        return []
     }
+    let effects: Vec<worker_core.Effect> = []
+    w.lane.misbehaved(clock, worker, mut effects)
+    effects
 }
 
 impl verify.Model<World, Act> for Pool {
     fn init(m: Pool, mut out: Vec<World>) {
-        let w = World { lane: worker_core.Lane.new() }
+        let w = World { lane: worker_core.Lane.new(terms(m.size)) }
         carry_out(m, mut w, [])
         out.push(move w)
     }
@@ -154,6 +166,7 @@ impl verify.Model<World, Act> for Pool {
             out.push(.Work(i))
             out.push(.Deliver(i))
             out.push(.Die(i))
+            for request in 0..s.due.len() { out.push(.Lie { worker: i, request }) }
         }
         for i in 0..s.ghosts.len() { out.push(.Late(i)) }
     }
@@ -163,12 +176,12 @@ impl verify.Model<World, Act> for Pool {
         let effects: Vec<worker_core.Effect> = []
         match a {
             .Tick => {
-                let sleeps = if w.lane.next_due(w.now, terms(m.size)) is .Some(due) { due > w.now + 1 } else { true }
+                let sleeps = if w.lane.next_due(w.now) is .Some(due) { due > w.now + 1 } else { true }
                 let asleep = sleeps && !w.behind
                 w.now += 1
                 if asleep {
                     let quiet = w.lane.clone()
-                    quiet.settle(w.now, terms(m.size), mut effects)
+                    quiet.settle(w.now, mut effects)
                     if effects.len() > 0 { w.faults.push(.Overslept) }
                     effects = []
                 }
@@ -179,11 +192,12 @@ impl verify.Model<World, Act> for Pool {
                 return .Some(w)
             },
             .Submit => {
-                let request = w.due.len()
-                if !w.lane.submit(terms(m.size), request, w.now + 2, 2 - request) { return .None }
+                let request = worker_core.RequestId { raw: w.due.len() }
+                if !w.lane.submit(request, w.now + 2, tries_of(request)) { return .None }
                 w.due.push(w.now + 2)
+                w.sends.push(0)
             },
-            .Cancel => { if !w.lane.cancel(0, mut effects) { return .None } },
+            .Cancel => { if !w.lane.cancel(worker_core.RequestId { raw: 0 }, mut effects) { return .None } },
             .Deploy => {
                 w.deploys += 1
                 let _ = w.lane.deploy()
@@ -206,12 +220,12 @@ impl verify.Model<World, Act> for Pool {
             .Deliver(i) => {
                 let .Some(request) = w.procs[i].answered else { return .None }
                 w.procs[i].answered = .None
-                hand_over(m, mut w, Reply { worker: w.procs[i].id, request })
+                effects = hand_over(m, mut w, Reply { worker: w.procs[i].id, request })
             },
             .Late(i) => {
                 let r = w.ghosts[i]
                 let _ = try w.ghosts.remove(i)
-                hand_over(m, mut w, r)
+                effects = hand_over(m, mut w, r)
             },
             .Die(i) => {
                 let p = w.procs[i]
@@ -221,7 +235,15 @@ impl verify.Model<World, Act> for Pool {
                 }
                 let _ = try w.procs.remove(i)
                 if p.answered is .Some(request) { w.ghosts.push(Reply { worker: p.id, request }) }
-                w.lane.exited(w.now, terms(m.size), p.id, mut effects)
+                w.lane.exited(w.now, p.id, mut effects)
+            },
+            .Lie { worker, request } => {
+                let p = w.procs[worker]
+                let named = worker_core.RequestId { raw: request }
+                if !p.up || p.told_to_end || p.asked == .Some(named) || p.answered == .Some(named) || w.crashes == m.crashes { return .None }
+                w.crashes += 1
+                if w.lane.answer(w.now, p.id, named) { w.faults.push(.WrongWorker) }
+                w.lane.misbehaved(w.now, p.id, mut effects)
             },
         }
         carry_out(m, mut w, move effects)
@@ -240,12 +262,13 @@ impl verify.Model<World, Act> for Pool {
                 .WrongWorker => "wrong_worker",
                 .NotSettled => "not_settled",
                 .Overslept => "overslept",
+                .TriedTooOften => "tried_too_often",
             }
             out.push(verify.FailureId.invariant("effects", .Custom(kind)))
         }
         for r in 0..s.due.len() {
             let ended: u64 = 0
-            for e in s.ends { if e == r { ended += 1 } }
+            for e in s.ends { if e.raw == r { ended += 1 } }
             if ended > 1 { out.push(verify.FailureId.invariant("one_end", .Custom("ended_twice"))) }
             if !s.behind && s.due[r] <= s.now && ended == 0 { out.push(verify.FailureId.invariant("one_end", .Custom("outlived_its_limit"))) }
         }
@@ -277,6 +300,10 @@ test "a new version: each request ends once, on the live version" {
     explored(Pool { bug: .None, size: 1, last: 3, crashes: 1, deploys: 1 }).assert_proved()
 }
 
+test "a second new version replaces the first: each request ends once, on the live version" {
+    explored(Pool { bug: .None, size: 1, last: 2, crashes: 1, deploys: 2 }).assert_proved()
+}
+
 test "two workers: each request ends once and in time" {
     explored(Pool { bug: .None, size: 2, last: 2, crashes: 1, deploys: 0 }).assert_proved()
 }
@@ -290,50 +317,99 @@ test "each unsafe shortcut is caught" {
     ])
 }
 
+priv fn worker(raw: u64) -> worker_core.WorkerId { worker_core.WorkerId { raw } }
+
+priv fn version(raw: u64) -> worker_core.Version { worker_core.Version { raw } }
+
 priv fn settled(mut l: worker_core.Lane, now_ms: u64) -> Vec<worker_core.Effect> {
     let out: Vec<worker_core.Effect> = []
-    l.settle(now_ms, terms(1), mut out)
+    l.settle(now_ms, mut out)
     out
 }
 
 test "a new version takes over once its workers are ready" {
-    let l = worker_core.Lane.new()
-    assert settled(mut l, 0) == [.Start { worker: 1, version: 1 }]
-    assert l.ready(1)
-    assert l.deploy() == .Some(2)
-    assert settled(mut l, 0) == [.Start { worker: 2, version: 2 }]
-    assert l.current() == 1 && l.rolling_out() == .Some(2)
-    assert l.ready(2)
-    assert settled(mut l, 1) == [.Switched(2), .Stop(1)]
-    assert l.current() == 2 && l.uses(1)
+    let l = worker_core.Lane.new(terms(1))
+    assert settled(mut l, 0) == [.Start { worker: worker(1), version: version(1) }]
+    assert l.ready(worker(1))
+    assert l.deploy() == .Some(version(2))
+    assert settled(mut l, 0) == [.Start { worker: worker(2), version: version(2) }]
+    assert l.current() == version(1) && l.rolling_out() == .Some(version(2))
+    assert l.ready(worker(2))
+    assert settled(mut l, 1) == [.Switched(version(2)), .Stop(worker(1))]
+    assert l.current() == version(2) && l.uses(version(1))
 }
 
 test "a new version that cannot start is refused and the old one stays" {
-    let l = worker_core.Lane.new()
+    let l = worker_core.Lane.new(terms(1))
     let out: Vec<worker_core.Effect> = []
     let _ = settled(mut l, 0)
-    assert l.ready(1)
+    assert l.ready(worker(1))
     let _ = l.deploy()
     let _ = settled(mut l, 0)
-    l.exited(0, terms(1), 2, mut out)
-    assert settled(mut l, 0) == [] && l.next_due(0, terms(1)) == .Some(1)
-    assert settled(mut l, 1) == [.Start { worker: 3, version: 2 }]
-    l.exited(1, terms(1), 3, mut out)
-    assert settled(mut l, 1) == [.Refused(2)] && l.current() == 1 && l.processes() == 1
+    l.exited(0, worker(2), mut out)
+    assert settled(mut l, 0) == [] && l.next_due(0) == .Some(1)
+    assert settled(mut l, 1) == [.Start { worker: worker(3), version: version(2) }]
+    l.exited(1, worker(3), mut out)
+    assert settled(mut l, 1) == [.Refused(version(2))] && l.current() == version(1) && l.processes() == 1
 }
 
 test "a worker that keeps dying is started less and less often" {
-    let l = worker_core.Lane.new()
-    let t = worker_core.Terms { restart_min_ms: 100, restart_max_ms: 1_000 }
+    let l = worker_core.Lane.new(worker_core.Terms { restart_min_ms: 100, restart_max_ms: 1_000 })
     let now: u64 = 0
     let waits: Vec<u64> = []
     for i in 1..=6 {
         let out: Vec<worker_core.Effect> = []
-        l.settle(now, t, mut out)
-        l.exited(now, t, i, mut out)
-        let due = l.next_due(now, t) ?? 0
+        l.settle(now, mut out)
+        l.exited(now, worker(i), mut out)
+        let due = l.next_due(now) ?? 0
         waits.push(due - now)
         now = due
     }
     assert waits == [100, 200, 400, 800, 1_000, 1_000]
+}
+
+test "no order of events, true or false, loses a request or breaks a rule of the lane" {
+    verify.property(name: "any_events", trials: 2_000) { mut t => keeps_count(mut t) }
+}
+
+priv fn some_count(mut tape: std.Tape) -> worker_core.Count { worker_core.Count(tape.pick(3) + 1) }
+
+priv fn some_pause(mut tape: std.Tape) -> worker_core.Pause { worker_core.Pause(tape.pick(6) + 1) }
+
+priv fn keeps_count(mut tape: std.Tape) -> bool {
+    let l = worker_core.Lane.new(.{
+        size: some_count(mut tape),
+        queue: some_count(mut tape),
+        start_within_ms: some_pause(mut tape),
+        stop_within_ms: some_pause(mut tape),
+        restart_min_ms: some_pause(mut tape),
+        restart_max_ms: some_pause(mut tape),
+        start_tries: some_count(mut tape),
+    })
+    let now: u64 = 0
+    let taken: u64 = 0
+    let ends: Vec<worker_core.RequestId> = []
+    let out: Vec<worker_core.Effect> = []
+    for _ in 0..60 {
+        out.clear()
+        let id = worker(tape.pick(12) + 1)
+        let request = worker_core.RequestId { raw: tape.pick(taken + 1) }
+        match tape.pick(16) {
+            0 | 1 | 2 => { if l.submit(worker_core.RequestId { raw: taken }, now + tape.pick(8), some_count(mut tape)) { taken += 1 } },
+            3 | 4 | 5 => { let _ = l.ready(id) },
+            6 | 7 | 8 | 9 => { if l.answer(now, id, request) { ends.push(request) } },
+            10 => l.misbehaved(now, id, mut out),
+            11 | 12 => l.exited(now, id, mut out),
+            13 => { let _ = l.cancel(request, mut out) },
+            14 => { let _ = l.deploy() },
+            _ => { if tape.pick(8) == 0 { l.close() } },
+        }
+        now += tape.pick(3)
+        if tape.pick(4) > 0 { l.settle(now, mut out) }
+        for e in out { if e is .Lost { request, loss: _ } { ends.push(request) } }
+        ends.sort()
+        for i in 1..ends.len() { if ends[i - 1] == ends[i] { return false } }
+        if taken != ends.len() + l.waiting() + l.working() { return false }
+    }
+    true
 }

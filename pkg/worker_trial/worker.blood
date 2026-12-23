@@ -3,10 +3,31 @@ namespace worker_trial
 priv fn serve(role: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix, std.tasks.Tasks } {
     if role == "broken" { return 9 }
     if role == "mute" { std.sys.Clock.sleep(std.time.seconds(60)) }
+    if role == "liar" || role == "noise" { return lie(role) ?? 1 }
     try {
         worker_serve.run { ask => obey(role, ask) }?
         0
     } catch { worker_serve.Broken.NotAWorker | worker_serve.Broken.Socket(_) => 1 }
+}
+
+priv fn lie(role: str) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(std.sys.Env.var(worker_core.SOCKET_VARIABLE) ?? "")?
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    worker_core.Frame.Hello { protocol: worker_core.PROTOCOL, key: std.bytes.of_str(std.sys.Env.var(worker_core.KEY_VARIABLE) ?? "") }.write(mut bytes)
+    std.sys.Net.send(fd, bytes)?
+    bytes.clear()
+    let _ = std.sys.Net.recv_upto(fd, mut bytes, 65_536)?
+    bytes.clear()
+    if role == "liar" {
+        worker_core.Frame.Answer { request: worker_core.RequestId { raw: std.u64.MAX }, body: [] }.write(mut bytes)
+    } else {
+        for i in 0..5_000 { bytes.push_byte((i * 31 % 251).to_u8()) }
+    }
+    std.sys.Net.send(fd, bytes)?
+    bytes.clear()
+    let _ = std.sys.Net.recv_upto(fd, mut bytes, 65_536)?
+    0
 }
 
 priv fn obey(role: str, ask: worker_serve.Ask) -> worker_serve.Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
@@ -16,6 +37,7 @@ priv fn obey(role: str, ask: worker_serve.Ask) -> worker_serve.Reply needs { std
     let rest = if cut < text.len() { text[cut + 1..].clone() } else { "" }
     let answer = match word {
         "echo" => rest,
+        "swell" => "x".repeat(std.num.parse_u64(rest) ?? 0),
         "role" => role.clone(),
         "pid" => "${std.sys.Process.pid()}",
         "sleep" => {
