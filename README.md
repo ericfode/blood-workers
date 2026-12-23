@@ -13,9 +13,9 @@ Runs work in separate processes from a Blood program. If the work hangs, crashes
 ## Add it
 
 ```sh
-blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_core
-blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_pool --caps Clock,Fs,Net,Process,Random
-blood pkg add github:ericfode/blood-workers@v0.1.0 --path pkg/worker_serve --caps Env,Net,Process,Scheduler
+blood pkg add github:ericfode/blood-workers@v0.2.0 --path pkg/worker_core
+blood pkg add github:ericfode/blood-workers@v0.2.0 --path pkg/worker_pool --caps Clock,Fs,Net,Process,Random
+blood pkg add github:ericfode/blood-workers@v0.2.0 --path pkg/worker_serve --caps Env,Net,Process,Scheduler
 ```
 
 To use a copy in your own workspace, list its folder in `members`, such as `"lib/blood-workers/pkg/*"`, and write the same `caps` on each `Dep`.
@@ -38,9 +38,11 @@ pub fn main() -> u8 {
 ```blood
 let pool = worker_pool.Pool.open("/tmp", worker_pool.Options {})?
 let lane = pool.add(worker_pool.Program { path: "/opt/app/worker" }, worker_core.Terms { size: 4 })
-let ticket = pool.submit(lane, std.bytes.of_str("hello"), 500, 1) ?? worker_pool.Ticket { lane, request: 0 }
 let events: Vec<worker_pool.Event> = []
-while events.is_empty() { pool.turn(1_000, mut events) ?? () }
+let sent = try pool.submit(lane, std.bytes.of_str("hello"), 500, 1)
+if sent is .Ok(_) {
+    while events.is_empty() { pool.turn(1_000, mut events) ?? () }
+}
 worker_pool.Pool.close(move pool, 1_000, mut events)
 ```
 
@@ -52,9 +54,26 @@ A lane is one program with its own workers and queue. One pool can hold many lan
 - `cancel(ticket, events)` ends a request and kills its worker if it is running.
 - `retire(lane)` finishes what the lane holds and then stops its workers.
 - `watch(fd, name, interest)` adds your own socket to the pool's wait. It comes back as `Event.Ready`.
-- `Program.data_limit_bytes` caps the memory a worker can allocate. A worker that goes over it dies, and its request is lost as `Crashed`.
+- `Program.data_limit_bytes` caps the memory a worker can allocate. A worker that goes over it dies, and its request is lost as `Crashed`. The smallest cap is 1 MiB.
+- A reply larger than `Options.frame_limit` reaches the caller as a refusal, and the worker lives on.
 
 A worker gets only the environment variables listed in `Program.env`. Give `Program.path` as a full path. When the pool's process dies, its workers stop, and the `workers-*` folder it made stays in the folder given to `open`.
+
+## Limits and ids
+
+Limits are types, so a wrong number does not compile and a pool never holds one.
+
+| Type | Holds | Used for |
+| --- | --- | --- |
+| `worker_core.Count` | 1 to 1,000,000 | `size`, `queue`, `start_tries`, `tries` |
+| `worker_core.Span` | up to 365 days in milliseconds | `within_ms` |
+| `worker_core.Pause` | 1 ms to 365 days | the times in `Terms`, `exit_check_ms` |
+| `worker_core.FrameLimit` | 1 KiB to 1 GiB | `frame_limit` |
+| `worker_pool.MemoryLimit` | 1 MiB and up | `data_limit_bytes` |
+
+A literal is checked by the compiler. For a number from outside, `worker_core.Count.check(n)` gives an `Option`.
+
+`RequestId`, `WorkerId` and `Version` are separate types, each with its number in `raw`. A `LaneId` belongs to the pool that made it. Using it with another pool stops the caller at that call.
 
 ## Workers in other languages
 
@@ -72,6 +91,19 @@ Exit when the socket closes.
 ## Checks
 
 Run `./gate.sh`. It needs Blood 0.0.19 and Clang.
+
+| Promise | Where it is checked |
+| --- | --- |
+| A worker has at most one request | the `Busy` phase holds one job, and `send` requires an idle worker |
+| A request goes only to the live version, before its limit | `send` requires both |
+| A new version takes over at one point, with a full set of workers | `take_over` requires it |
+| A lane never runs more than `size` workers beside the live ones | `settle` ensures it |
+| Nothing overdue is left standing | `settle` ensures it |
+| An answer counts only for the request its worker holds, in time | the model |
+| Each request ends once, and runs at most `tries` times | the model |
+| No bytes or false answers from a worker stop the pool | random events and bytes, and real workers that lie |
+
+The model is the real lane code, run through every order of events in small cases. It also has to catch four unsafe variants.
 
 ## Status
 

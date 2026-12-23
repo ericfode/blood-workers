@@ -1,0 +1,37 @@
+namespace worker_core
+
+pub type Count = u64 where self >= 1 && self <= 1_000_000
+
+pub type Span = u64 where self <= 31_536_000_000
+
+pub type Pause = u64 where self >= 1 && self <= 31_536_000_000
+
+pub type FrameLimit = u64 where self >= 1_024 && self <= 1_073_741_824
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Terms {
+    pub size: Count = ONE
+    pub queue: Count = QUEUE
+    pub start_within_ms: Pause = START_WITHIN
+    pub stop_within_ms: Pause = STOP_WITHIN
+    pub restart_min_ms: Pause = RESTART_MIN
+    pub restart_max_ms: Pause = RESTART_MAX
+    pub start_tries: Count = START_TRIES
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct RequestId { pub raw: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct WorkerId { pub raw: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Version { pub raw: u64 }
+
+priv const ONE: Count = 1
+priv const QUEUE: Count = 1_024
+priv const START_TRIES: Count = 3
+priv const START_WITHIN: Pause = 10_000
+priv const STOP_WITHIN: Pause = 2_000
+priv const RESTART_MIN: Pause = 100
+priv const RESTART_MAX: Pause = 30_000
