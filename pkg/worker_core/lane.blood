@@ -14,6 +14,16 @@ pub enum Effect {
     Refused { version: Version }
 }
 
+pub service Effects { fn emit(effect: Effect); }
+
+pub service Pending { fn take() -> Vec<Effect>; }
+
+pub layer Effects.Queue: Effects, Pending {
+    let queue: Mutex<Vec<Effect>> = Mutex.new([])
+    fn emit(effect: Effect) { queue.with { mut q => q.push(effect) } }
+    fn take() -> Vec<Effect> { queue.with { mut q => std.mem.take(mut q) } }
+}
+
 @derive(Copy, Eq, Ord, Hash)
 priv struct Job {
     priv request: RequestId
@@ -75,17 +85,17 @@ pub fn Lane.submit(mut l: Lane, request: RequestId, due_ms: u64, tries: Count) -
     true
 }
 
-pub fn Lane.cancel(mut l: Lane, request: RequestId, mut out: Vec<Effect>) -> bool {
+pub fn Lane.cancel(mut l: Lane, request: RequestId) -> bool needs { Effects } {
     let waiting = l.queue.len()
     l.queue.retain { j => j.request != request }
     let found = l.queue.len() < waiting
     for i in 0..l.workers.len() {
         if l.workers[i].phase is .Busy(job) && job.request == request {
-            kill(mut l, i, mut out)
+            kill(mut l, i)
             found = true
         }
     }
-    if found { out.push(.Lost { request, loss: .Cancelled }) }
+    if found { Effects.emit(.Lost { request, loss: .Cancelled }) }
     found
 }
 
@@ -100,6 +110,17 @@ pub fn Lane.deploy(mut l: Lane) -> Option<Version> {
 pub fn Lane.close(mut l: Lane) {
     l.closing = true
     l.rollout = .None
+}
+
+pub fn Lane.abort(mut l: Lane) needs { Effects } ensures { _ => l.finished() } {
+    l.close()
+    for job in l.queue { Effects.emit(.Lost { request: job.request, loss: .Cancelled }) }
+    l.queue.clear()
+    for worker in l.workers {
+        if worker.phase != .Killed { Effects.emit(.Kill(worker.id)) }
+        if worker.phase is .Busy(job) { Effects.emit(.Lost { request: job.request, loss: .Cancelled }) }
+    }
+    l.workers.clear()
 }
 
 pub fn Lane.ready(mut l: Lane, worker: WorkerId) -> bool {
@@ -118,26 +139,26 @@ pub fn Lane.answer(mut l: Lane, now_ms: u64, worker: WorkerId, request: RequestI
     true
 }
 
-pub fn Lane.misbehaved(mut l: Lane, now_ms: u64, worker: WorkerId, mut out: Vec<Effect>) {
+pub fn Lane.misbehaved(mut l: Lane, now_ms: u64, worker: WorkerId) needs { Effects } {
     let .Some(i) = at(l, worker) else { return }
     if l.workers[i].phase is .Killed { return }
-    release(mut l, i, now_ms, mut out)
-    kill(mut l, i, mut out)
+    release(mut l, i, now_ms)
+    kill(mut l, i)
 }
 
-pub fn Lane.exited(mut l: Lane, now_ms: u64, worker: WorkerId, mut out: Vec<Effect>) {
+pub fn Lane.exited(mut l: Lane, now_ms: u64, worker: WorkerId) needs { Effects } {
     let .Some(i) = at(l, worker) else { return }
-    release(mut l, i, now_ms, mut out)
+    release(mut l, i, now_ms)
     l.workers.retain { w => w.id != worker }
 }
 
-pub fn Lane.settle(mut l: Lane, now_ms: u64, mut out: Vec<Effect>)
+pub fn Lane.settle(mut l: Lane, now_ms: u64) needs { Effects }
     ensures { _ => within_size(l) && nothing_overdue(l, now_ms) } {
-    expire(mut l, now_ms, mut out)
-    roll(mut l, mut out)
-    dispatch(mut l, now_ms, mut out)
-    retire(mut l, now_ms, mut out)
-    start(mut l, now_ms, mut out)
+    expire(mut l, now_ms)
+    roll(mut l)
+    dispatch(mut l, now_ms)
+    retire(mut l, now_ms)
+    start(mut l, now_ms)
 }
 
 pub fn Lane.next_due(l: Lane, now_ms: u64) -> Option<u64> {
@@ -178,72 +199,72 @@ pub fn Lane.processes(l: Lane) -> u64 { l.workers.len() }
 
 pub fn Lane.finished(l: Lane) -> bool { l.closing && l.queue.is_empty() && l.workers.is_empty() }
 
-priv fn expire(mut l: Lane, now_ms: u64, mut out: Vec<Effect>) {
-    for j in l.queue { if j.due_ms <= now_ms { out.push(.Lost { request: j.request, loss: .TimedOut }) } }
+priv fn expire(mut l: Lane, now_ms: u64) needs { Effects } {
+    for j in l.queue { if j.due_ms <= now_ms { Effects.emit(.Lost { request: j.request, loss: .TimedOut }) } }
     l.queue.retain { j => j.due_ms > now_ms }
     for i in 0..l.workers.len() {
         match l.workers[i].phase {
             .Starting(due) if due <= now_ms => {
                 blame(mut l, now_ms, l.workers[i].version)
-                kill(mut l, i, mut out)
+                kill(mut l, i)
             },
             .Busy(job) if job.due_ms <= now_ms => {
-                out.push(.Lost { request: job.request, loss: .TimedOut })
-                kill(mut l, i, mut out)
+                Effects.emit(.Lost { request: job.request, loss: .TimedOut })
+                kill(mut l, i)
             },
-            .Stopping(due) if due <= now_ms => kill(mut l, i, mut out),
+            .Stopping(due) if due <= now_ms => kill(mut l, i),
             _ => (),
         }
     }
 }
 
-priv fn roll(mut l: Lane, mut out: Vec<Effect>) {
+priv fn roll(mut l: Lane) needs { Effects } {
     let .Some(r) = l.rollout else { return }
     if r.trouble.failures >= l.terms.start_tries {
         l.rollout = .None
-        out.push(.Refused { version: r.version })
+        Effects.emit(.Refused { version: r.version })
         return
     }
-    if idle(l, r.version) >= l.terms.size { take_over(mut l, r.version, mut out) }
+    if idle(l, r.version) >= l.terms.size { take_over(mut l, r.version) }
 }
 
-priv fn take_over(mut l: Lane, version: Version, mut out: Vec<Effect>)
+priv fn take_over(mut l: Lane, version: Version) needs { Effects }
     requires version > l.current && idle(l, version) == l.terms.size {
     l.current = version
     l.trouble = CALM
     l.rollout = .None
-    out.push(.Switched { version })
+    Effects.emit(.Switched { version })
 }
 
-priv fn dispatch(mut l: Lane, now_ms: u64, mut out: Vec<Effect>) {
+priv fn dispatch(mut l: Lane, now_ms: u64) needs { Effects } {
     let taken: u64 = 0
     for i in 0..l.workers.len() {
         if taken == l.queue.len() { break }
         if l.workers[i].version == l.current && l.workers[i].phase is .Idle {
-            send(mut l, i, l.queue[taken], now_ms, mut out)
+            send(mut l, i, l.queue[taken], now_ms)
             taken += 1
         }
     }
     l.queue.drop_front(taken)
 }
 
-priv fn send(mut l: Lane, i: u64, job: Job, now_ms: u64, mut out: Vec<Effect>)
+priv fn send(mut l: Lane, i: u64, job: Job, now_ms: u64) needs { Effects }
     requires l.workers[i].phase == .Idle && l.workers[i].version == l.current && job.due_ms > now_ms {
     l.workers[i].phase = .Busy(job)
-    out.push(.Send { worker: l.workers[i].id, request: job.request, left_ms: job.due_ms - now_ms })
+    Effects.emit(.Send { worker: l.workers[i].id, request: job.request, left_ms: job.due_ms - now_ms })
 }
 
-priv fn retire(mut l: Lane, now_ms: u64, mut out: Vec<Effect>) {
+priv fn retire(mut l: Lane, now_ms: u64) needs { Effects } {
     let done = l.closing && l.queue.is_empty()
     for i in 0..l.workers.len() {
         let w = l.workers[i]
         let wanted = !done && (w.version == l.current || l.rolling_out() == .Some(w.version))
         if !wanted {
             match w.phase {
-                .Starting(_) => kill(mut l, i, mut out),
+                .Starting(_) => kill(mut l, i),
                 .Idle => {
                     l.workers[i].phase = .Stopping(now_ms + l.terms.stop_within_ms)
-                    out.push(.Stop(w.id))
+                    Effects.emit(.Stop(w.id))
                 },
                 _ => (),
             }
@@ -251,36 +272,36 @@ priv fn retire(mut l: Lane, now_ms: u64, mut out: Vec<Effect>) {
     }
 }
 
-priv fn start(mut l: Lane, now_ms: u64, mut out: Vec<Effect>) {
-    while wants_current(l) && l.trouble.hold_ms <= now_ms { start_one(mut l, now_ms, l.current, mut out) }
+priv fn start(mut l: Lane, now_ms: u64) needs { Effects } {
+    while wants_current(l) && l.trouble.hold_ms <= now_ms { start_one(mut l, now_ms, l.current) }
     let .Some(r) = l.rollout else { return }
-    while wants_next(l, r.version) && r.trouble.hold_ms <= now_ms { start_one(mut l, now_ms, r.version, mut out) }
+    while wants_next(l, r.version) && r.trouble.hold_ms <= now_ms { start_one(mut l, now_ms, r.version) }
 }
 
-priv fn start_one(mut l: Lane, now_ms: u64, version: Version, mut out: Vec<Effect>)
+priv fn start_one(mut l: Lane, now_ms: u64, version: Version) needs { Effects }
     requires count(l, version) < l.terms.size {
     let id = WorkerId { raw: l.last_worker.raw + 1 }
     l.last_worker = id
     l.workers.push(Worker { id, version, phase: .Starting(now_ms + l.terms.start_within_ms) })
-    out.push(.Start { worker: id, version })
+    Effects.emit(.Start { worker: id, version })
 }
 
-priv fn kill(mut l: Lane, i: u64, mut out: Vec<Effect>) requires l.workers[i].phase != .Killed {
+priv fn kill(mut l: Lane, i: u64) needs { Effects } requires l.workers[i].phase != .Killed {
     l.workers[i].phase = .Killed
-    out.push(.Kill(l.workers[i].id))
+    Effects.emit(.Kill(l.workers[i].id))
 }
 
-priv fn release(mut l: Lane, i: u64, now_ms: u64, mut out: Vec<Effect>) {
+priv fn release(mut l: Lane, i: u64, now_ms: u64) needs { Effects } {
     match l.workers[i].phase {
-        .Busy(job) => give_back(mut l, job, mut out),
+        .Busy(job) => give_back(mut l, job),
         .Starting(_) | .Idle => blame(mut l, now_ms, l.workers[i].version),
         .Stopping(_) | .Killed => (),
     }
 }
 
-priv fn give_back(mut l: Lane, job: Job, mut out: Vec<Effect>) {
+priv fn give_back(mut l: Lane, job: Job) needs { Effects } {
     let .Some(tries) = Count.check(job.tries - 1) else {
-        out.push(.Lost { request: job.request, loss: .Crashed })
+        Effects.emit(.Lost { request: job.request, loss: .Crashed })
         return
     }
     l.queue.insert(0, Job { tries, ..job }) ?? ()

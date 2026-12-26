@@ -1,0 +1,55 @@
+namespace worker_pool.pool_tests
+
+priv layer Poll.Interrupted: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert timeout_ns == .Some(0)
+        fail std.sys.IoError { kind: .BrokenPipe, path: "wait" }
+    }
+    ..
+}
+
+test "a failed poll leaves the timeout that woke it available exactly once" {
+    provide { std.sys.Host, Poll.Interrupted, worker_pool.Pool.Live("/tmp", worker_pool.Options {}) } {
+        let lane = worker_pool.Pool.add(worker_pool.Program { path: "/unused" }, worker_core.Terms {})
+        let submitted = worker_pool.Pool.submit(lane, [], 0, 1)?
+        worker_pool.Pool.retire(lane)
+        assert (try worker_pool.Pool.turn(5_000)) is .Err(e) && e.path == "wait"
+        let events = worker_pool.Pool.take_events()
+        assert events.len() == 1
+        assert events[0] is .Done { ticket, result: .Lost(.TimedOut) } && ticket == submitted
+        worker_pool.Pool.shutdown(0)
+        assert worker_pool.Pool.take_events().is_empty()
+    }
+}
+
+test "leaving the pool on failure releases its directory and leaves a watched socket with its owner" {
+    provide { std.sys.Host } {
+        let parent = "/tmp/live-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir_mode(parent, 448)?
+        defer std.sys.Fs.remove_tree(parent) ?? ()
+        let (read, write) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move read)
+        defer std.sys.Net.close_quiet(move write)
+        let failed = try {
+            provide { worker_pool.Pool.Live(parent, worker_pool.Options {}) } {
+                worker_pool.Pool.watch(read.borrow(), 1, .of(.Readable))?
+                worker_pool.Pool.rewatch(read.borrow(), 2, .of(.Readable))?
+                std.sys.Net.send(write, "a")?
+                worker_pool.Pool.turn(500)?
+                let events = worker_pool.Pool.take_events()
+                assert events.len() == 1
+                assert events[0] is .Ready { token: 2, readable: true, .. }
+                worker_pool.Pool.unwatch(read.borrow())?
+                worker_pool.Pool.turn(0)?
+                assert worker_pool.Pool.take_events().is_empty()
+                worker_pool.Pool.watch(read.borrow(), 3, .of(.Readable))?
+                fail std.sys.IoError { kind: .Invalid, path: "leave" }
+            }
+            false
+        } catch { std.sys.IoError { path, .. } => path == "leave" }
+        assert failed
+        assert std.sys.Fs.list(parent)?.is_empty()
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(read, mut bytes, 1)? == 1
+    }
+}
