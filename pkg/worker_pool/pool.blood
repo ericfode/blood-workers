@@ -50,7 +50,72 @@ pub enum Event {
 @derive(Copy, Eq)
 pub enum NotTaken { Busy, TooLarge { bytes: u64 } }
 
-pub linear struct Pool {
+pub service Pool {
+    fn add(move program: Program, terms: worker_core.Terms) -> LaneId
+    fn submit(lane: LaneId, move body: Vec<u8>, within_ms: worker_core.Span, tries: worker_core.Count) -> Ticket fails { NotTaken }
+    fn cancel(ticket: Ticket) -> bool
+    fn deploy(lane: LaneId, move program: Program) -> Option<worker_core.Version>
+    fn retire(lane: LaneId)
+    fn lane(lane: LaneId) -> worker_core.Lane
+    fn finished() -> bool
+    fn watch(fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) fails { std.sys.IoError }
+    fn rewatch(fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) fails { std.sys.IoError }
+    fn unwatch(fd: std.os.BorrowedFd) fails { std.sys.IoError }
+    fn turn(wait_ms: u64) fails { std.sys.IoError }
+    fn shutdown(within_ms: worker_core.Span)
+    fn take_events() -> Vec<Event>
+}
+
+pub layer Pool.Live(parent: str, options: Options): Pool needs { Driver, std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    let state: Mutex<State> = open(parent, options)?
+    defer release(move state)
+
+    fn add(move program: Program, terms: worker_core.Terms) -> LaneId {
+        state.with { mut p => p.add(move program, terms) }
+    }
+
+    fn submit(lane: LaneId, move body: Vec<u8>, within_ms: worker_core.Span, tries: worker_core.Count) -> Ticket fails { NotTaken } {
+        state.with { mut p => p.submit(lane, move body, within_ms, tries)? }
+    }
+
+    fn cancel(ticket: Ticket) -> bool { state.with { mut p => p.cancel(ticket) } }
+
+    fn deploy(lane: LaneId, move program: Program) -> Option<worker_core.Version> {
+        state.with { mut p => p.deploy(lane, move program) }
+    }
+
+    fn retire(lane: LaneId) { state.with { mut p => p.retire(lane) } }
+
+    fn lane(lane: LaneId) -> worker_core.Lane { state.with { mut p => p.lane(lane) } }
+
+    fn finished() -> bool { state.with { mut p => p.finished() } }
+
+    fn watch(fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) fails { std.sys.IoError } {
+        state.with { mut p => std.sys.Poll.register_fd(mut p.poller, fd, token(WATCHED, name), interest)? }
+    }
+
+    fn rewatch(fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) fails { std.sys.IoError } {
+        state.with { mut p => std.sys.Poll.modify_fd(mut p.poller, fd, token(WATCHED, name), interest)? }
+    }
+
+    fn unwatch(fd: std.os.BorrowedFd) fails { std.sys.IoError } {
+        state.with { mut p => std.sys.Poll.deregister_fd(mut p.poller, fd)? }
+    }
+
+    fn turn(wait_ms: u64) fails { std.sys.IoError } {
+        state.with { mut p => p.turn(if p.events.is_empty() { wait_ms } else { 0 })? }
+    }
+
+    fn shutdown(within_ms: worker_core.Span) { state.with { mut p => p.shutdown(within_ms) } }
+
+    fn take_events() -> Vec<Event> { state.with { mut p => std.mem.take(mut p.events) } }
+}
+
+priv bundle Driver = { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random }
+
+priv linear struct State {
+    priv events: Vec<Event> = []
+    priv stopped: bool = false
     priv id: u64
     priv options: Options
     priv dir: str
@@ -100,7 +165,7 @@ priv const GREETING_LIMIT: worker_core.FrameLimit = 1_024
 priv const EXIT_CHECK: worker_core.Pause = 10
 priv const LIMITED: str = "ulimit -d \"$1\" && shift && exec \"$@\""
 
-pub fn Pool.open(parent: str, options: Options) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn open(parent: str, options: Options) -> Mutex<State> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
     let dir = "$parent/workers-${random_name()?}"
     std.sys.Fs.create_dir_mode(dir, 448)?
     errdefer std.sys.Fs.remove_tree(dir) ?? ()
@@ -111,7 +176,7 @@ pub fn Pool.open(parent: str, options: Options) -> Pool needs { std.sys.Fs, std.
     let poller = std.sys.Poll.open()?
     errdefer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register(mut poller, listener, token(LISTENER, 0), .of(.Readable))?
-    Pool {
+    Mutex.new(State {
         id: random_number()?,
         options,
         dir,
@@ -123,10 +188,10 @@ pub fn Pool.open(parent: str, options: Options) -> Pool needs { std.sys.Fs, std.
         requests: 0,
         ready: [],
         scratch: std.bytes.Bytes.new(),
-    }
+    })
 }
 
-pub fn Pool.add(mut p: Pool, move program: Program, terms: worker_core.Terms) -> LaneId {
+priv fn State.add(mut p: State, move program: Program, terms: worker_core.Terms) -> LaneId requires !p.stopped {
     let programs: Map<worker_core.Version, Program> = Map.new()
     let lane = worker_core.Lane.new(terms)
     programs.insert(lane.current(), move program)
@@ -134,7 +199,7 @@ pub fn Pool.add(mut p: Pool, move program: Program, terms: worker_core.Terms) ->
     lane_id(p, p.lanes.len() - 1)
 }
 
-pub fn Pool.submit(mut p: Pool, lane: LaneId, move body: Vec<u8>, within_ms: worker_core.Span, tries: worker_core.Count) -> Ticket needs { std.sys.Clock } fails { NotTaken } requires owns(p, lane) {
+priv fn State.submit(mut p: State, lane: LaneId, move body: Vec<u8>, within_ms: worker_core.Span, tries: worker_core.Count) -> Ticket needs { std.sys.Clock } fails { NotTaken } requires owns(p, lane) {
     if !p.options.frame_limit.fits(body) { fail .TooLarge(body.len()) }
     let request = worker_core.RequestId { raw: p.requests + 1 }
     if !p.lanes[lane.index].lane.submit(request, now() + within_ms, tries) { fail .Busy }
@@ -143,71 +208,69 @@ pub fn Pool.submit(mut p: Pool, lane: LaneId, move body: Vec<u8>, within_ms: wor
     Ticket { lane, request }
 }
 
-pub fn Pool.cancel(mut p: Pool, ticket: Ticket, mut events: Vec<Event>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process } requires owns(p, ticket.lane) {
-    let effects: Vec<worker_core.Effect> = []
-    let found = p.lanes[ticket.lane.index].lane.cancel(ticket.request, mut effects)
-    for e in effects { carry_out(mut p, ticket.lane, e, mut events) }
-    found
+priv fn State.cancel(mut p: State, ticket: Ticket) -> bool needs { Driver } requires owns(p, ticket.lane) {
+    provide { worker_core.Effects.Queue } {
+        let found = p.lanes[ticket.lane.index].lane.cancel(ticket.request)
+        for e in worker_core.Pending.take() { carry_out(mut p, ticket.lane, e) }
+        found
+    }
 }
 
-pub fn Pool.deploy(mut p: Pool, lane: LaneId, move program: Program) -> Option<worker_core.Version> requires owns(p, lane) {
+priv fn State.deploy(mut p: State, lane: LaneId, move program: Program) -> Option<worker_core.Version> requires owns(p, lane) {
     let .Some(version) = p.lanes[lane.index].lane.deploy() else { return .None }
     p.lanes[lane.index].programs.insert(version, move program)
     .Some(version)
 }
 
-pub fn Pool.retire(mut p: Pool, lane: LaneId) requires owns(p, lane) { p.lanes[lane.index].lane.close() }
+priv fn State.retire(mut p: State, lane: LaneId) requires owns(p, lane) { p.lanes[lane.index].lane.close() }
 
-pub fn Pool.lane(p: Pool, lane: LaneId) -> worker_core.Lane requires owns(p, lane) { p.lanes[lane.index].lane.clone() }
+priv fn State.lane(p: State, lane: LaneId) -> worker_core.Lane requires owns(p, lane) { p.lanes[lane.index].lane.clone() }
 
-pub fn Pool.finished(p: Pool) -> bool {
+priv fn State.finished(p: State) -> bool {
     for b in p.lanes { if !b.lane.finished() { return false } }
     true
 }
 
-pub fn Pool.watch(mut p: Pool, fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Poll.register_fd(mut p.poller, fd, token(WATCHED, name), interest)?
-}
-
-pub fn Pool.rewatch(mut p: Pool, fd: std.os.BorrowedFd, name: WatchId, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Poll.modify_fd(mut p.poller, fd, token(WATCHED, name), interest)?
-}
-
-pub fn Pool.unwatch(mut p: Pool, fd: std.os.BorrowedFd) needs { std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Poll.deregister_fd(mut p.poller, fd)?
-}
-
-pub fn Pool.turn(mut p: Pool, wait_ms: u64, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
-    let before = events.len()
-    settle(mut p, mut events)
-    let wait = if events.len() > before { 0 } else { std.num.min(wait_ms, quiet_ms(p)) }
+priv fn State.turn(mut p: State, wait_ms: u64) needs { Driver, std.sys.Unix } fails { std.sys.IoError } {
+    if p.stopped { return }
+    let before = p.events.len()
+    settle(mut p)
+    let wait = if p.events.len() > before { 0 } else { std.num.min(wait_ms, quiet_ms(p)) }
     let ready = std.mem.take(mut p.ready)
     let _ = std.sys.Poll.wait(mut p.poller, mut ready, .Some(wait * 1_000_000))?
     for ev in ready {
         let name = ev.token.raw % KIND
         match ev.token.raw / KIND {
             LISTENER => welcome(mut p),
-            SOCKET => attend(mut p, name.to_i32(), ev.writable, mut events),
-            _ => events.push(.Ready { token: name, readable: ev.readable, writable: ev.writable, closed: ev.hangup || ev.error }),
+            SOCKET => attend(mut p, name.to_i32(), ev.writable),
+            _ => p.events.push(.Ready { token: name, readable: ev.readable, writable: ev.writable, closed: ev.hangup || ev.error }),
         }
     }
     p.ready = move ready
-    bury(mut p, mut events)
-    settle(mut p, mut events)
+    bury(mut p)
+    settle(mut p)
 }
 
-pub fn Pool.close(move p: Pool, within_ms: worker_core.Span, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } {
+priv fn State.shutdown(mut p: State, within_ms: worker_core.Span) needs { Driver, std.sys.Unix } {
+    if p.stopped { return }
     for b in mut p.lanes { b.lane.close() }
     let until = now() + within_ms
     while !p.finished() && now() < until {
-        try { p.turn(until - std.num.min(now(), until), mut events)? } catch { std.sys.IoError { .. } => { break } }
+        try { p.turn(until - std.num.min(now(), until))? } catch { std.sys.IoError { .. } => { break } }
     }
-    for i in 0..p.lanes.len() {
-        for request in p.lanes[i].bodies.keys_view() {
-            events.push(.Done { ticket: Ticket { lane: lane_id(p, i), request }, result: .Lost(.Cancelled) })
+    provide { worker_core.Effects.Queue } {
+        for i in 0..p.lanes.len() {
+            p.lanes[i].lane.abort()
+            for e in worker_core.Pending.take() { carry_out(mut p, lane_id(p, i), e) }
         }
     }
-    let Pool { dir, listener, poller, members, guests, .. } = move p
+    let members = std.mem.replace(mut p.members, Vec.new_linear<Member>())
+    members.drain_with { move m => end_member(move m) }
+    p.stopped = true
+}
+
+priv fn release(move state: Mutex<State>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let State { dir, listener, poller, members, guests, .. } = Mutex.into_inner(move state)
     members.drain_with { move m => end_member(move m) }
     for g in guests { shut(g.socket) }
     std.sys.Poll.close(mut poller) ?? ()
@@ -215,73 +278,66 @@ pub fn Pool.close(move p: Pool, within_ms: worker_core.Span, mut events: Vec<Eve
     std.sys.Fs.remove_tree(dir) ?? ()
 }
 
-priv fn lane_id(p: Pool, index: u64) -> LaneId { LaneId { pool: p.id, index } }
+priv fn lane_id(p: State, index: u64) -> LaneId { LaneId { pool: p.id, index } }
 
-priv fn owns(p: Pool, lane: LaneId) -> bool { lane.pool == p.id && lane.index < p.lanes.len() }
+priv fn owns(p: State, lane: LaneId) -> bool { lane.pool == p.id && lane.index < p.lanes.len() }
 
-priv fn settle(mut p: Pool, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
-    let effects: Vec<worker_core.Effect> = []
-    for i in 0..p.lanes.len() {
-        loop {
-            effects.clear()
-            p.lanes[i].lane.settle(now(), mut effects)
-            if effects.is_empty() { break }
-            for e in effects {
-                if e is .Start { worker, version } {
-                    start(mut p, lane_id(p, i), worker, version, mut events)
-                } else {
-                    carry_out(mut p, lane_id(p, i), e, mut events)
-                }
+priv fn settle(mut p: State) needs { Driver } {
+    provide { worker_core.Effects.Queue } {
+        for i in 0..p.lanes.len() {
+            let lane = lane_id(p, i)
+            loop {
+                p.lanes[i].lane.settle(now())
+                let effects = worker_core.Pending.take()
+                if effects.is_empty() { break }
+                for e in effects { carry_out(mut p, lane, e) }
             }
         }
     }
 }
 
-priv fn carry_out(mut p: Pool, lane: LaneId, e: worker_core.Effect, mut events: Vec<Event>) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+priv fn carry_out(mut p: State, lane: LaneId, e: worker_core.Effect) needs { Driver } {
     match e {
-        .Start { .. } => (),
+        .Start { worker, version } => start(mut p, lane, worker, version),
         .Send { worker, request, left_ms } => {
             let .Some(i) = member_of(p, lane, worker) else { return }
             if p.lanes[lane.index].bodies.get_view(request) is .Some(body) { worker_core.write_ask(mut p.members[i].outbox, request, left_ms, body.view_of()) }
             let _ = flush(mut p, i)
         },
-        .Stop(worker) => {
+        .Stop(worker) | .Kill(worker) => {
             let .Some(i) = member_of(p, lane, worker) else { return }
             p.members[i].ending = true
             hang_up(mut p, i)
-        },
-        .Kill(worker) => {
-            let .Some(i) = member_of(p, lane, worker) else { return }
-            p.members[i].ending = true
-            hang_up(mut p, i)
-            let pid = std.sys.IoChild.pid(p.members[i].child).to_u64()
-            if pid > 0 { std.sys.Process.kill(pid, SIGKILL) ?? () }
+            if e is .Kill(_) {
+                let pid = std.sys.IoChild.pid(p.members[i].child).to_u64()
+                if pid > 0 { std.sys.Process.kill(pid, SIGKILL) ?? () }
+            }
         },
         .Lost { request, loss } => {
-            finish(mut p, lane, request, .Lost(loss), mut events)
+            finish(mut p, lane, request, .Lost(loss))
         },
         .Switched(version) => {
             forget_programs(mut p, lane)
-            events.push(.Switched { lane, version })
+            p.events.push(.Switched { lane, version })
         },
         .Refused(version) => {
             forget_programs(mut p, lane)
-            events.push(.Refused { lane, version })
+            p.events.push(.Refused { lane, version })
         },
     }
 }
 
-priv fn finish(mut p: Pool, lane: LaneId, request: worker_core.RequestId, move result: Result, mut events: Vec<Event>) {
-    if p.lanes[lane.index].bodies.remove(request) is .Some(_) { events.push(.Done { ticket: Ticket { lane, request }, result }) }
+priv fn finish(mut p: State, lane: LaneId, request: worker_core.RequestId, move result: Result) {
+    if p.lanes[lane.index].bodies.remove(request) is .Some(_) { p.events.push(.Done { ticket: Ticket { lane, request }, result }) }
 }
 
-priv fn forget_programs(mut p: Pool, lane: LaneId) {
+priv fn forget_programs(mut p: State, lane: LaneId) {
     let old: Vec<worker_core.Version> = []
     for v in p.lanes[lane.index].programs.keys_view() { if !p.lanes[lane.index].lane.uses(v) { old.push(v) } }
     for v in old { let _ = p.lanes[lane.index].programs.remove(v) }
 }
 
-priv fn start(mut p: Pool, lane: LaneId, worker: worker_core.WorkerId, version: worker_core.Version, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn start(mut p: State, lane: LaneId, worker: worker_core.WorkerId, version: worker_core.Version) needs { Driver } {
     let begun = try {
         let key = random_name()?
         let command = command_for(p, lane, version, key)
@@ -301,12 +357,12 @@ priv fn start(mut p: Pool, lane: LaneId, worker: worker_core.WorkerId, version: 
         Option<std.sys.IoError>.None
     } catch { e => .Some(e) }
     if begun is .Some(error) {
-        events.push(.NotStarted { lane, version, error: error.clone() })
-        gone(mut p, lane, worker, mut events)
+        p.events.push(.NotStarted { lane, version, error: error.clone() })
+        gone(mut p, lane, worker)
     }
 }
 
-priv fn command_for(p: Pool, lane: LaneId, version: worker_core.Version, key: str) -> std.sys.Command {
+priv fn command_for(p: State, lane: LaneId, version: worker_core.Version, key: str) -> std.sys.Command {
     let nothing = Program { path: "" }
     let program = p.lanes[lane.index].programs.lookup(version) ?? nothing
     let env: Vec<str> = []
@@ -327,18 +383,15 @@ priv fn command_for(p: Pool, lane: LaneId, version: worker_core.Version, key: st
     command
 }
 
-priv fn gone(mut p: Pool, lane: LaneId, worker: worker_core.WorkerId, mut events: Vec<Event>) needs { std.sys.Clock } {
-    let effects: Vec<worker_core.Effect> = []
-    p.lanes[lane.index].lane.exited(now(), worker, mut effects)
-    for e in effects {
-        if e is .Lost { request, loss } {
-            finish(mut p, lane, request, .Lost(loss), mut events)
-        }
+priv fn gone(mut p: State, lane: LaneId, worker: worker_core.WorkerId) needs { Driver } {
+    provide { worker_core.Effects.Queue } {
+        p.lanes[lane.index].lane.exited(now(), worker)
+        for e in worker_core.Pending.take() { carry_out(mut p, lane, e) }
     }
     forget_programs(mut p, lane)
 }
 
-priv fn welcome(mut p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+priv fn welcome(mut p: State) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
     let listener = std.os.from_raw(p.listener)
     loop {
         let next: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
@@ -358,10 +411,10 @@ priv fn welcome(mut p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
     let _ = std.os.into_raw(move listener)
 }
 
-priv fn attend(mut p: Pool, fd: i32, writable: bool, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
+priv fn attend(mut p: State, fd: i32, writable: bool) needs { Driver } {
     for i in 0..p.members.len_linear() {
         if p.members[i].socket == .Some(fd) {
-            if writable && flush(mut p, i) is .Shut { misbehaved(mut p, i, mut events) } else { listen(mut p, i, mut events) }
+            if writable && flush(mut p, i) is .Shut { misbehaved(mut p, i) } else { listen(mut p, i) }
             return
         }
     }
@@ -373,7 +426,7 @@ priv fn attend(mut p: Pool, fd: i32, writable: bool, mut events: Vec<Event>) nee
     }
 }
 
-priv fn greet(mut p: Pool, g: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn greet(mut p: State, g: u64) needs { std.sys.Net, std.sys.Poll } {
     let fd = p.guests[g].socket
     p.scratch.clear()
     let flow = receive(fd, mut p.scratch)
@@ -393,7 +446,7 @@ priv fn greet(mut p: Pool, g: u64) needs { std.sys.Net, std.sys.Poll } {
     drop_socket(mut p.poller, fd)
 }
 
-priv fn listen(mut p: Pool, i: u64, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
+priv fn listen(mut p: State, i: u64) needs { Driver } {
     let .Some(fd) = p.members[i].socket else { return }
     p.scratch.clear()
     let flow = receive(fd, mut p.scratch)
@@ -410,21 +463,22 @@ priv fn listen(mut p: Pool, i: u64, mut events: Vec<Event>) needs { std.sys.Cloc
                 _ => { break false },
             }
             if !p.lanes[lane.index].lane.answer(now(), worker, request) { break false }
-            finish(mut p, lane, request, move result, mut events)
+            finish(mut p, lane, request, move result)
         }
     } catch { worker_core.BadFrame { .. } => false }
-    if !whole || flow is .Shut { misbehaved(mut p, i, mut events) }
+    if !whole || flow is .Shut { misbehaved(mut p, i) }
 }
 
-priv fn misbehaved(mut p: Pool, i: u64, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } {
-    let effects: Vec<worker_core.Effect> = []
+priv fn misbehaved(mut p: State, i: u64) needs { Driver } {
     let lane = p.members[i].lane
-    p.lanes[lane.index].lane.misbehaved(now(), p.members[i].worker, mut effects)
-    for e in effects { carry_out(mut p, lane, e, mut events) }
+    provide { worker_core.Effects.Queue } {
+        p.lanes[lane.index].lane.misbehaved(now(), p.members[i].worker)
+        for e in worker_core.Pending.take() { carry_out(mut p, lane, e) }
+    }
     hang_up(mut p, i)
 }
 
-priv fn bury(mut p: Pool, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Process } {
+priv fn bury(mut p: State) needs { Driver } {
     let i: u64 = 0
     while i < p.members.len_linear() {
         let exit: Option<std.sys.Exit> = if p.members[i].socket is .Some(_) { .None } else {
@@ -437,8 +491,8 @@ priv fn bury(mut p: Pool, mut events: Vec<Event>) needs { std.sys.Clock, std.sys
                     .Ok(m) => {
                         let Member { child, lane, worker, version, .. } = move m
                         std.sys.IoChild.abort(move child)
-                        events.push(.Exited { lane, version, exit: how })
-                        gone(mut p, lane, worker, mut events)
+                        p.events.push(.Exited { lane, version, exit: how })
+                        gone(mut p, lane, worker)
                     },
                     .Err(_) => (),
                 }
@@ -447,7 +501,7 @@ priv fn bury(mut p: Pool, mut events: Vec<Event>) needs { std.sys.Clock, std.sys
     }
 }
 
-priv fn quiet_ms(p: Pool) -> u64 needs { std.sys.Clock } {
+priv fn quiet_ms(p: State) -> u64 needs { std.sys.Clock } {
     let at = now()
     let wait = std.u64.MAX / 1_000_000
     let exit_check: u64 = p.options.exit_check_ms
@@ -458,7 +512,7 @@ priv fn quiet_ms(p: Pool) -> u64 needs { std.sys.Clock } {
     wait
 }
 
-priv fn flush(mut p: Pool, i: u64) -> Flow needs { std.sys.Net, std.sys.Poll } {
+priv fn flush(mut p: State, i: u64) -> Flow needs { std.sys.Net, std.sys.Poll } {
     let .Some(raw) = p.members[i].socket else { return .Open }
     let sent: u64 = 0
     let fd = std.os.from_raw(raw)
@@ -474,7 +528,7 @@ priv fn flush(mut p: Pool, i: u64) -> Flow needs { std.sys.Net, std.sys.Poll } {
     flow
 }
 
-priv fn hang_up(mut p: Pool, i: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn hang_up(mut p: State, i: u64) needs { std.sys.Net, std.sys.Poll } {
     if p.members[i].socket is .Some(fd) {
         p.members[i].socket = .None
         drop_socket(mut p.poller, fd)
@@ -490,7 +544,7 @@ priv fn receive(raw: i32, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net
     flow
 }
 
-priv fn member_of(p: Pool, lane: LaneId, worker: worker_core.WorkerId) -> Option<u64> {
+priv fn member_of(p: State, lane: LaneId, worker: worker_core.WorkerId) -> Option<u64> {
     for i in 0..p.members.len_linear() { if p.members[i].lane == lane && p.members[i].worker == worker { return .Some(i) } }
     .None
 }

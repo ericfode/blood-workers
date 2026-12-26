@@ -45,10 +45,10 @@ priv struct Seen {
     priv refused: u64
     priv exits: u64
     priv signals: u64
+    priv done: u64 = 0
 }
 
-priv linear struct Bench {
-    priv pool: worker_pool.Pool
+priv struct Bench {
     priv lane: worker_pool.LaneId
     priv seen: Seen
     priv me: str
@@ -58,28 +58,31 @@ priv fn program(me: str, role: str) -> worker_pool.Program { worker_pool.Program
 
 priv fn quick(size: worker_core.Count) -> worker_core.Terms { worker_core.Terms { size, queue: 1_000, start_within_ms: 3_000, stop_within_ms: 500, restart_min_ms: 5, restart_max_ms: 50, start_tries: 2 } }
 
-priv fn bench(role: str, size: worker_core.Count, limit: Option<worker_pool.MemoryLimit>) -> Bench needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn bench(role: str, size: worker_core.Count, limit: Option<worker_pool.MemoryLimit>) -> Bench needs { std.sys.Process, worker_pool.Pool } fails { std.sys.IoError } {
     let me = std.sys.Process.self_path()?
-    let pool = worker_pool.Pool.open("/tmp", worker_pool.Options {})?
-    let lane = pool.add(worker_pool.Program { data_limit_bytes: limit, ..program(me, role) }, if role == "mute" { worker_core.Terms { start_within_ms: 300, ..quick(size) } } else { quick(size) })
-    Bench { pool: move pool, lane, seen: Seen { answers: Map.new(), versions: Map.new(), lost: Map.new(), refusals: Map.new(), switched: 0, refused: 0, exits: 0, signals: 0 }, me }
+    let lane = worker_pool.Pool.add(worker_pool.Program { data_limit_bytes: limit, ..program(me, role) }, if role == "mute" { worker_core.Terms { start_within_ms: 300, ..quick(size) } } else { quick(size) })
+    Bench { lane, seen: Seen { answers: Map.new(), versions: Map.new(), lost: Map.new(), refusals: Map.new(), switched: 0, refused: 0, exits: 0, signals: 0 }, me }
 }
 
-priv fn ask(mut b: Bench, text: str, within_ms: worker_core.Span, tries: worker_core.Count) -> worker_core.RequestId needs { std.sys.Clock } {
-    let t = try { b.pool.submit(b.lane, std.bytes.of_str(text), within_ms, tries)? } catch { worker_pool.NotTaken.Busy | worker_pool.NotTaken.TooLarge(_) => { return NOT_TAKEN } }
+priv fn ask(b: Bench, text: str, within_ms: worker_core.Span, tries: worker_core.Count) -> worker_core.RequestId needs { worker_pool.Pool } {
+    let t = try { worker_pool.Pool.submit(b.lane, std.bytes.of_str(text), within_ms, tries)? } catch { worker_pool.NotTaken.Busy | worker_pool.NotTaken.TooLarge(_) => { return NOT_TAKEN } }
     t.request
 }
 
-priv fn note(mut s: Seen, events: Vec<worker_pool.Event>) {
-    for e in events {
-        match e {
-            .Done { ticket, result } => match result {
-                .Answer { version, body } => {
-                    s.answers.insert(ticket.request, std.text.from_utf8_slice(body) ?? "?")
-                    s.versions.insert(ticket.request, version.raw)
-                },
-                .Refusal { version: _, reason } => s.refusals.insert(ticket.request, std.text.from_utf8_slice(reason) ?? "?"),
-                .Lost(loss) => s.lost.insert(ticket.request, loss),
+priv fn drain(mut s: Seen) needs { worker_pool.Pool } {
+    let events = worker_pool.Pool.take_events()
+    for e in move events {
+        match move e {
+            .Done { ticket, result } => {
+                s.done += 1
+                match move result {
+                    .Answer { version, body } => {
+                        s.answers.insert(ticket.request, std.text.from_utf8_slice(body) ?? "?")
+                        s.versions.insert(ticket.request, version.raw)
+                    },
+                    .Refusal { version: _, reason } => s.refusals.insert(ticket.request, std.text.from_utf8_slice(reason) ?? "?"),
+                    .Lost(loss) => s.lost.insert(ticket.request, loss),
+                }
             },
             .Switched { lane: _, version } => { s.switched = version.raw },
             .Refused { lane: _, version } => { s.refused = version.raw },
@@ -92,15 +95,14 @@ priv fn note(mut s: Seen, events: Vec<worker_pool.Event>) {
     }
 }
 
-priv fn turn(mut b: Bench) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
-    let events: Vec<worker_pool.Event> = []
-    b.pool.turn(5_000, mut events)?
-    note(mut b.seen, events)
+priv fn turn(mut b: Bench) needs { worker_pool.Pool } fails { std.sys.IoError } {
+    worker_pool.Pool.turn(5_000)?
+    drain(mut b.seen)
 }
 
 priv fn ended(s: Seen, request: worker_core.RequestId) -> bool { s.answers.contains(request) || s.lost.contains(request) || s.refusals.contains(request) }
 
-priv fn outcome(mut b: Bench, request: worker_core.RequestId) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn outcome(mut b: Bench, request: worker_core.RequestId) -> str needs { std.sys.Clock, worker_pool.Pool } fails { std.sys.IoError } {
     let until = std.sys.Clock.now() + 20_000_000_000
     while !ended(b.seen, request) && std.sys.Clock.now() < until { turn(mut b)? }
     if b.seen.answers.lookup(request) is .Some(a) { return a.clone() }
@@ -109,68 +111,65 @@ priv fn outcome(mut b: Bench, request: worker_core.RequestId) -> str needs { std
     "nothing"
 }
 
-priv fn finish(move b: Bench) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } {
-    let Bench { pool, .. } = move b
-    let events: Vec<worker_pool.Event> = []
-    worker_pool.Pool.close(move pool, 1_000, mut events)
-}
-
 priv fn case(name: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
     if name == "orphan" { return orphan()? }
+    provide { worker_pool.Pool.Live("/tmp", worker_pool.Options {}) } { exercise(name)? }
+}
+
+priv fn exercise(name: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, worker_pool.Pool } fails { std.sys.IoError } {
     if name == "close" { return close()? }
     let b = bench(match name { "slow_start" => "mute", "liar" | "noise" => name, _ => "first" }, if name == "echo" || name == "deploy" { 3 } else { 1 }, if name == "memory" { .Some(150_000_000) } else { .None })?
-    defer finish(move b)
     match name {
         "echo" => echo(mut b)?,
         "deadline" => deadline(mut b)?,
         "crash" => {
-            let a = ask(mut b, "crash", 5_000, 2)
-            let c = ask(mut b, "trap", 5_000, 1)
-            let d = ask(mut b, "echo:alive", 5_000, 1)
+            let a = ask(b, "crash", 5_000, 2)
+            let c = ask(b, "trap", 5_000, 1)
+            let d = ask(b, "echo:alive", 5_000, 1)
             same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?} ${b.seen.exits}", "crashed crashed alive 3")
         },
         "retry" => {
             let marker = "/tmp/worker-trial-${std.sys.Process.pid()}"
-            let a = ask(mut b, "once:$marker", 5_000, 2)
+            let a = ask(b, "once:$marker", 5_000, 2)
             let got = outcome(mut b, a)?
             std.sys.Fs.remove(marker) ?? ()
             same(got, "second")
         },
         "refusal" => {
-            let a = ask(mut b, "refuse:no", 5_000, 2)
+            let a = ask(b, "refuse:no", 5_000, 2)
             same(outcome(mut b, a)?, "refused:no")
         },
         "swollen" => {
-            let a = ask(mut b, "swell:17000000", 10_000, 1)
-            let c = ask(mut b, "echo:alive", 5_000, 1)
+            let a = ask(b, "swell:17000000", 10_000, 1)
+            let c = ask(b, "echo:alive", 5_000, 1)
             same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${b.seen.exits}", "refused:the reply of 17000000 bytes is over the frame limit alive 0")
         },
         "liar" | "noise" => {
-            let a = ask(mut b, "echo:x", 5_000, 2)
-            let c = ask(mut b, "echo:x", 5_000, 1)
+            let a = ask(b, "echo:x", 5_000, 2)
+            let c = ask(b, "echo:x", 5_000, 1)
             same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${b.seen.answers.len()}", "crashed crashed 0")
         },
         "cancel" => cancel(mut b)?,
         "full" => {
-            for _ in 0..1_000 { let _ = ask(mut b, "echo:x", 5_000, 1) }
-            same("${ask(mut b, "echo:x", 5_000, 1).raw}", "0")
+            for _ in 0..1_000 { let _ = ask(b, "echo:x", 5_000, 1) }
+            same("${ask(b, "echo:x", 5_000, 1).raw}", "0")
         },
         "deploy" => deploy(mut b)?,
         "bad_deploy" => {
-            let _ = b.pool.deploy(b.lane, program(b.me, "broken"))
+            let _ = worker_pool.Pool.deploy(b.lane, program(b.me, "broken"))
             while b.seen.refused == 0 { turn(mut b)? }
-            let a = ask(mut b, "role", 5_000, 1)
+            let a = ask(b, "role", 5_000, 1)
             same("${b.seen.refused} ${b.seen.switched} ${outcome(mut b, a)?}", "2 0 first")
         },
         "slow_start" => {
-            let a = ask(mut b, "role", 500, 1)
+            let a = ask(b, "role", 500, 1)
             let got = outcome(mut b, a)?
             same("$got ${b.seen.signals}", "timed out 1")
         },
         "memory" => {
-            let a = ask(mut b, "eat:50000000", 10_000, 1)
-            let c = ask(mut b, "eat:500000000", 10_000, 1)
-            let d = ask(mut b, "echo:alive", 10_000, 1)
+            let a = ask(b, "eat:50000000", 10_000, 1)
+            let c = ask(b, "eat:500000000", 10_000, 1)
+            let d = ask(b, "echo:alive", 10_000, 1)
             same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?}", "48 crashed alive")
         },
         _ => "unknown case",
@@ -179,12 +178,12 @@ priv fn case(name: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, s
 
 priv fn same(got: str, want: str) -> str { if got == want { "" } else { "got $got, wanted $want" } }
 
-priv fn echo(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn echo(mut b: Bench) -> str needs { std.sys.Clock, worker_pool.Pool } fails { std.sys.IoError } {
     let sent: Vec<(worker_core.RequestId, u64)> = []
     for i in 0..300 {
         let size = if i % 50 == 7 { 3_000_000 + i } else { i * 37 }
         let body = "x".repeat(size)
-        sent.push((ask(mut b, "echo:$body", 20_000, 1), size))
+        sent.push((ask(b, "echo:$body", 20_000, 1), size))
     }
     for (request, size) in sent {
         let got = outcome(mut b, request)?
@@ -193,42 +192,47 @@ priv fn echo(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Po
     same("${b.seen.exits}", "0")
 }
 
-priv fn deadline(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
-    let warm = ask(mut b, "pid", 5_000, 1)
+priv fn deadline(mut b: Bench) -> str needs { std.sys.Clock, worker_pool.Pool } fails { std.sys.IoError } {
+    let warm = ask(b, "pid", 5_000, 1)
     let first = outcome(mut b, warm)?
     let before = std.sys.Clock.now()
-    let a = ask(mut b, "spin", 200, 5)
-    let c = ask(mut b, "sleep:100000", 5_000, 1)
+    let a = ask(b, "spin", 200, 5)
+    let c = ask(b, "sleep:100000", 5_000, 1)
     let got = outcome(mut b, a)?
     let ms = (std.sys.Clock.now() - before) / 1_000_000
     if ms < 199 || ms > 400 { return "the limit of 200 ms ended after $ms ms" }
-    let _ = b.pool.cancel(worker_pool.Ticket { lane: b.lane, request: c }, mut [])
-    let d = ask(mut b, "pid", 5_000, 1)
+    let _ = worker_pool.Pool.cancel(worker_pool.Ticket { lane: b.lane, request: c })
+    let d = ask(b, "pid", 5_000, 1)
     let second = outcome(mut b, d)?
     if first == second { return "the overdue process $first still answers" }
     same(got, "timed out")
 }
 
-priv fn cancel(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
-    let warm = ask(mut b, "role", 5_000, 1)
-    let _ = outcome(mut b, warm)?
-    let a = ask(mut b, "spin", 60_000, 1)
-    let c = ask(mut b, "echo:x", 60_000, 1)
-    let events: Vec<worker_pool.Event> = []
-    b.pool.turn(20, mut events)?
-    for request in [a, c] { if !b.pool.cancel(worker_pool.Ticket { lane: b.lane, request }, mut events) { return "request ${request.raw} was not found" } }
-    note(mut b.seen, events)
-    let d = ask(mut b, "echo:next", 5_000, 1)
-    same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?}", "cancelled cancelled next")
+priv fn cancel(mut b: Bench) -> str needs { std.sys.Clock, worker_pool.Pool } fails { std.sys.IoError } {
+    let warm = ask(b, "role", 5_000, 1)
+    if outcome(mut b, warm)? != "first" { return "worker did not start" }
+    let a = ask(b, "spin", 60_000, 1)
+    let c = ask(b, "echo:x", 60_000, 1)
+    worker_pool.Pool.turn(20)?
+    for request in [a, c] {
+        let ticket = worker_pool.Ticket { lane: b.lane, request }
+        if !worker_pool.Pool.cancel(ticket) { return "request ${request.raw} was not found" }
+        if worker_pool.Pool.cancel(ticket) { return "request ${request.raw} was cancelled twice" }
+    }
+    drain(mut b.seen)
+    if b.seen.done != 3 { return "expected the warmup and both cancellations before the next turn" }
+    if !worker_pool.Pool.take_events().is_empty() { return "cancellation events were delivered twice" }
+    let d = ask(b, "echo:next", 5_000, 1)
+    same("${outcome(mut b, a)?} ${outcome(mut b, c)?} ${outcome(mut b, d)?} ${b.seen.done}", "cancelled cancelled next 4")
 }
 
-priv fn deploy(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn deploy(mut b: Bench) -> str needs { std.sys.Clock, worker_pool.Pool } fails { std.sys.IoError } {
     let sent: Vec<worker_core.RequestId> = []
     let after: Vec<worker_core.RequestId> = []
     for i in 0..2_000 {
-        if i == 400 { let _ = b.pool.deploy(b.lane, program(b.me, "second")) }
+        if i == 400 { let _ = worker_pool.Pool.deploy(b.lane, program(b.me, "second")) }
         if b.seen.switched == 0 || after.len() < 50 {
-            let request = ask(mut b, "sleep:1", 20_000, 1)
+            let request = ask(b, "sleep:1", 20_000, 1)
             sent.push(request)
             if b.seen.switched > 0 { after.push(request) }
             turn(mut b)?
@@ -245,12 +249,13 @@ priv fn deploy(mut b: Bench) -> str needs { std.sys.Clock, std.sys.Net, std.sys.
 }
 
 priv fn abandon() needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
-    let b = bench("first", 1, .None)?
-    defer finish(move b)
-    let a = ask(mut b, "pid", 5_000, 1)
-    std.sys.Stdio.write_out("${outcome(mut b, a)?}\n")?
-    let c = ask(mut b, "spin", 60_000, 1)
-    let _ = outcome(mut b, c)?
+    provide { worker_pool.Pool.Live("/tmp", worker_pool.Options {}) } {
+        let b = bench("first", 1, .None)?
+        let a = ask(b, "pid", 5_000, 1)
+        std.sys.Stdio.write_out("${outcome(mut b, a)?}\n")?
+        let c = ask(b, "spin", 60_000, 1)
+        let _ = outcome(mut b, c)?
+    }
 }
 
 priv fn orphan() -> str needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
@@ -271,16 +276,18 @@ priv fn orphan() -> str needs { std.sys.Clock, std.sys.Process } fails { std.sys
     same("$alive $left", "true false")
 }
 
-priv fn close() -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Unix } fails { std.sys.IoError } {
+priv fn close() -> str needs { std.sys.Process, worker_pool.Pool } fails { std.sys.IoError } {
     let b = bench("first", 2, .None)?
-    let short = ask(mut b, "sleep:50", 5_000, 1)
-    let long = ask(mut b, "spin", 60_000, 1)
-    let queued = ask(mut b, "sleep:50", 60_000, 1)
-    let events: Vec<worker_pool.Event> = []
-    b.pool.turn(20, mut events) ?? ()
-    let Bench { pool, seen, .. } = move b
-    worker_pool.Pool.close(move pool, 700, mut events)
-    note(mut seen, events)
-    let lost = seen.lost.lookup(long) == .Some(.Cancelled)
-    same("${seen.answers.lookup(short) ?? ""} ${seen.answers.lookup(queued) ?? ""} $lost", "first first true")
+    let short = ask(b, "sleep:50", 5_000, 1)
+    let long = ask(b, "spin", 60_000, 1)
+    let queued = ask(b, "sleep:50", 60_000, 1)
+    worker_pool.Pool.turn(20)?
+    worker_pool.Pool.shutdown(700)
+    if !worker_pool.Pool.finished() { return "a lane survived shutdown" }
+    if ask(b, "echo:late", 1_000, 1) != NOT_TAKEN { return "the stopped lane accepted work" }
+    drain(mut b.seen)
+    worker_pool.Pool.shutdown(0)
+    if !worker_pool.Pool.take_events().is_empty() { return "shutdown events were delivered twice" }
+    let lost = b.seen.lost.lookup(long) == .Some(.Cancelled)
+    same("${b.seen.answers.lookup(short) ?? ""} ${b.seen.answers.lookup(queued) ?? ""} $lost ${b.seen.done}", "first first true 3")
 }
