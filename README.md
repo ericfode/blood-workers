@@ -1,5 +1,7 @@
 # blood-workers
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-workers.svg)](https://bloodpkg.org/pkg/ericfode/blood-workers/)
+
 Runs work in separate processes from a Blood program. If the work hangs, crashes or uses too much memory, only its process ends.
 
 | Package | Use it in | Capabilities |
